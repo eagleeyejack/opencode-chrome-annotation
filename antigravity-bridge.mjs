@@ -1,0 +1,204 @@
+#!/usr/bin/env node
+// antigravity-bridge.mjs - exposes Antigravity conversations to the
+// opencode-annotate Chrome extension, speaking the same HTTP contract as the
+// OpenCode plugin (see v2/index.js and bridge-core.mjs).
+//
+//   npx opencode-annotate@latest antigravity-bridge --install    start at login (macOS)
+//   npx opencode-annotate@latest antigravity-bridge --uninstall  remove it again
+//   npx opencode-annotate@latest antigravity-bridge              run in the foreground
+//
+// From a checkout, `node antigravity-bridge.mjs [--install | --uninstall]` does the same.
+//
+// The running Antigravity language server writes a discovery file to
+// <appData>/daemon/hub_<port>.json with its local HTTP port and CSRF token.
+// Chats come from its ConversationService (Connect HTTP+JSON), the API
+// Antigravity documents for scripts and plugins. Delivery uses Antigravity's
+// own `agentapi send-message`, which posts into the chat's message inbox and
+// wakes it; the agent sees the annotation as a system message. A chat that has
+// never run a turn keeps inbox messages queued without waking, so only chats
+// that have run are listed. Closing a chat archives it, which Antigravity can
+// undo, rather than deleting the transcript.
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { httpError, isMain, runBridge } from "./bridge-core.mjs";
+
+const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), ".gemini", "antigravity");
+const daemonDir = join(appDataDir, "daemon");
+const agentapiPath = join(appDataDir, "bin", "agentapi");
+const RPC_TIMEOUT_MS = 5000;
+const SEND_TIMEOUT_MS = 15000;
+const LIST_PAGE_SIZE = 50;
+const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NOT_RUNNING = "Antigravity isn't running. Open it and try again.";
+const NOT_AVAILABLE = "That Antigravity chat is no longer available. Pick another chat and try again.";
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0); // throws ESRCH once the process is gone
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Old discovery files outlive their server, so keep only live ones and prefer
+// the newest when several are running.
+function readHub() {
+  let files;
+  try {
+    files = readdirSync(daemonDir);
+  } catch {
+    return null;
+  }
+  const hubs = [];
+  for (const file of files) {
+    if (!/^hub_\d+\.json$/.test(file))
+      continue;
+    const path = join(daemonDir, file);
+    let entry;
+    try {
+      entry = JSON.parse(readFileSync(path, "utf-8"));
+    } catch {
+      continue;
+    }
+    if (!Number.isInteger(entry?.httpPort) || typeof entry?.csrfToken !== "string" || !Number.isInteger(entry?.pid))
+      continue;
+    if (!isAlive(entry.pid))
+      continue;
+    hubs.push({ address: `127.0.0.1:${entry.httpPort}`, csrfToken: entry.csrfToken, mtime: statSync(path).mtimeMs });
+  }
+  hubs.sort((a, b) => b.mtime - a.mtime);
+  return hubs[0] || null;
+}
+
+function requireHub() {
+  const hub = readHub();
+  if (!hub)
+    throw httpError(503, NOT_RUNNING);
+  return hub;
+}
+
+async function rpc(hub, method, body) {
+  let response;
+  try {
+    response = await fetch(`http://${hub.address}/product.v1.ConversationService/${method}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": hub.csrfToken
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(RPC_TIMEOUT_MS)
+    });
+  } catch {
+    throw httpError(503, NOT_RUNNING);
+  }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok)
+    throw Object.assign(new Error(payload?.message || `Antigravity ${method} failed (${response.status})`), { code: payload?.code });
+  return payload;
+}
+
+function updatedAt(conversation) {
+  return Date.parse(conversation?.state?.updateTime || "") || 0;
+}
+
+function toSession(conversation) {
+  return {
+    id: conversation.id,
+    title: conversation.annotations?.title || conversation.state?.summary || conversation.id,
+    directory: "",
+    updatedAt: updatedAt(conversation),
+    status: conversation.state?.runState === "RUN_STATE_RUNNING" ? "busy" : "idle"
+  };
+}
+
+async function listSessions() {
+  const hub = readHub();
+  if (!hub)
+    return [];
+  const { conversations = [] } = await rpc(hub, "ListConversations", { pageSize: LIST_PAGE_SIZE });
+  return conversations
+    .filter((conversation) => updatedAt(conversation) > 0)
+    .map(toSession)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+async function getConversation(hub, sessionId) {
+  if (!CONVERSATION_ID.test(sessionId))
+    throw new Error(NOT_AVAILABLE);
+  try {
+    return await rpc(hub, "GetConversation", { conversationId: sessionId });
+  } catch (error) {
+    if (error?.status)
+      throw error;
+    throw new Error(NOT_AVAILABLE);
+  }
+}
+
+async function checkSession(sessionId) {
+  const conversation = await getConversation(requireHub(), sessionId);
+  if (conversation.annotations?.archived)
+    throw new Error(NOT_AVAILABLE);
+  if (!updatedAt(conversation))
+    throw new Error("That Antigravity chat hasn't started yet. Send it a message in Antigravity first, then try again.");
+}
+
+function runAgentapi(hub, args) {
+  if (!existsSync(agentapiPath))
+    throw new Error(`Antigravity's agentapi was not found at ${agentapiPath}. Update Antigravity and try again.`);
+  const env = { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken };
+  return new Promise((resolve, reject) => {
+    execFile(agentapiPath, args, { env, encoding: "utf-8", timeout: SEND_TIMEOUT_MS, maxBuffer: 1 << 20 }, (error, stdout) => {
+      let output = null;
+      try {
+        output = JSON.parse(stdout || "null");
+      } catch {}
+      if (output?.error)
+        return reject(new Error(`Antigravity refused the message: ${output.error}`));
+      if (error)
+        return reject(new Error(`Could not reach Antigravity: ${error.message}`));
+      resolve(output);
+    });
+  });
+}
+
+// agentapi exits 0 with the accepted message echoed back; anything else means
+// it never reached the chat's inbox, so the extension keeps the annotation.
+async function deliver(sessionId, text) {
+  const hub = requireHub();
+  if (!CONVERSATION_ID.test(sessionId))
+    throw new Error(NOT_AVAILABLE);
+  const output = await runAgentapi(hub, ["send-message", "--title=Chrome annotation", sessionId, text]);
+  if (output?.response?.sendMessage?.recipientId !== sessionId)
+    throw new Error("Antigravity did not confirm the message. Check the chat and try again.");
+}
+
+async function closeSession(sessionId) {
+  const hub = requireHub();
+  await getConversation(hub, sessionId);
+  await rpc(hub, "UpdateConversation", { conversationId: sessionId, annotations: { archived: true } });
+}
+
+export const adapter = {
+  name: "antigravity-bridge",
+  agent: "antigravity",
+  label: "Antigravity",
+  version: "antigravity-bridge/0.1.0",
+  identity: { appDataDir },
+  transport: "agentapi-send-message",
+  screenshotDir: join(tmpdir(), "antigravity-bridge", "annotations"),
+  scriptPath: fileURLToPath(import.meta.url),
+  installEnv: { ANTIGRAVITY_APP_DATA_DIR: process.env.ANTIGRAVITY_APP_DATA_DIR },
+  listSessions,
+  checkSession,
+  deliver,
+  closeSession
+};
+
+if (isMain(import.meta.url))
+  await runBridge(adapter, process.argv.slice(2));
