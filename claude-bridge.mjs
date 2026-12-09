@@ -3,7 +3,7 @@
 // opencode-annotate Chrome extension, speaking the same HTTP contract as the
 // OpenCode plugin (see v2/index.js).
 //
-//   npx opencode-annotate@latest claude-bridge --install    start at login (macOS)
+//   npx opencode-annotate@latest claude-bridge --install    run in the background and at login
 //   npx opencode-annotate@latest claude-bridge --uninstall  remove it again
 //   npx opencode-annotate@latest claude-bridge              run in the foreground
 //
@@ -21,11 +21,11 @@
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { installService, uninstallService } from "./bridge-service.mjs";
 
 const APP_ID = "opencode-chrome-annotation";
 const AGENT = "claude-code";
@@ -36,7 +36,6 @@ const HOST = "127.0.0.1";
 const BODY_LIMIT = 10 * 1024 * 1024;
 const SCREENSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const IMAGE_TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
-const LAUNCH_LABEL = "com.opencode-annotate.claude-bridge";
 
 // Claude Code honours CLAUDE_CONFIG_DIR, so the registry lives wherever it does.
 const claudeDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
@@ -391,92 +390,34 @@ async function start() {
   throw new Error(`All ports ${PORT_START}-${PORT_END} are busy`);
 }
 
-function launchAgentPath() {
-  return join(homedir(), "Library", "LaunchAgents", `${LAUNCH_LABEL}.plist`);
-}
-
-// npx runs us from a cache folder npm may clear, so the LaunchAgent runs a
-// copy kept here instead. The bridge is one file with no dependencies.
-function installedScriptPath() {
-  return join(homedir(), "Library", "Application Support", "opencode-annotate", "claude-bridge.mjs");
-}
-
-function xml(value) {
-  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function launchctl(args) {
-  return spawnSync("launchctl", args, { encoding: "utf-8" });
-}
-
-async function install() {
-  if (process.platform !== "darwin")
-    throw new Error("--install sets up a macOS LaunchAgent. On other systems, run `npx opencode-annotate@latest claude-bridge` from your login scripts.");
-  const plistPath = launchAgentPath();
-  const logPath = join(homedir(), "Library", "Logs", "claude-bridge.log");
-  const scriptPath = installedScriptPath();
-  mkdirSync(dirname(scriptPath), { recursive: true });
-  copyFileSync(fileURLToPath(import.meta.url), scriptPath);
-  // launchd has no shell PATH (nvm, Homebrew), so pin the node binary running us.
-  const args = [process.execPath, scriptPath];
-  let env = "";
-  if (process.env.CLAUDE_CONFIG_DIR)
-    env = `  <key>EnvironmentVariables</key>\n  <dict>\n    <key>CLAUDE_CONFIG_DIR</key>\n    <string>${xml(process.env.CLAUDE_CONFIG_DIR)}</string>\n  </dict>\n`;
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${LAUNCH_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-${args.map((arg) => `    <string>${xml(arg)}</string>`).join("\n")}
-  </array>
-${env}  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>StandardErrorPath</key>
-  <string>${xml(logPath)}</string>
-  <key>StandardOutPath</key>
-  <string>${xml(logPath)}</string>
-</dict>
-</plist>
-`;
-  mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
-  writeFileSync(plistPath, plist);
-  const domain = `gui/${process.getuid()}`;
-  const service = `${domain}/${LAUNCH_LABEL}`;
-  launchctl(["bootout", service]); // fails harmlessly when not loaded
-  // bootout returns before the old job is gone; bootstrapping too soon fails
-  // with "5: Input/output error", so wait for it to unload, then retry.
-  for (let i = 0; i < 50 && launchctl(["print", service]).status === 0; i++)
-    await sleep(100);
-  let result = launchctl(["bootstrap", domain, plistPath]);
-  for (let attempt = 0; attempt < 5 && result.status !== 0; attempt++) {
-    await sleep(500);
-    result = launchctl(["bootstrap", domain, plistPath]);
+// Stops a bridge for the same registry, wherever it was started from.
+async function stopRunningBridge() {
+  const running = await findRunningBridge();
+  if (!running?.pid)
+    return;
+  try {
+    process.kill(running.pid);
+  } catch {
+    return;
   }
-  if (result.status !== 0)
-    throw new Error(`launchctl bootstrap failed: ${(result.stderr || result.stdout).trim()}`);
-  console.log(`Installed ${plistPath}`);
-  console.log(`Runs ${scriptPath} with ${process.execPath}`);
-  console.log(`The bridge now starts at login. Log: ${logPath}`);
-  console.log("Remove it with: npx opencode-annotate@latest claude-bridge --uninstall");
+  for (let i = 0; i < 20; i++) {
+    try {
+      process.kill(running.pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
-function uninstall() {
-  const plistPath = launchAgentPath();
-  launchctl(["bootout", `gui/${process.getuid()}/${LAUNCH_LABEL}`]);
-  rmSync(plistPath, { force: true });
-  rmSync(installedScriptPath(), { force: true });
-  console.log(`Removed ${plistPath} and the installed bridge`);
-}
+// --install copies this file and bridge-service.mjs, which it imports.
+const SERVICE = {
+  name: "claude-bridge",
+  files: [fileURLToPath(import.meta.url), fileURLToPath(new URL("./bridge-service.mjs", import.meta.url))],
+  env: { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR },
+  stopRunning: stopRunningBridge,
+  isRunning: async () => Boolean(await findRunningBridge())
+};
 
 // Accept both `claude-bridge.mjs --install` and the package bin form
 // `opencode-annotate claude-bridge --install`.
@@ -485,9 +426,9 @@ if (args[0] === "claude-bridge")
   args.shift();
 const command = args[0];
 if (command === "--install")
-  await install();
+  await installService(SERVICE);
 else if (command === "--uninstall")
-  uninstall();
+  uninstallService(SERVICE);
 else if (command === undefined)
   await start();
 else {
