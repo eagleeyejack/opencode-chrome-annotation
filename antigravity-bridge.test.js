@@ -8,6 +8,7 @@ import { createServer, request } from "node:http";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonicalDirectory } from "./bridge-core.mjs";
 
 const EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnop";
 const CSRF = "test-csrf-token";
@@ -240,6 +241,37 @@ test("close archives the chat instead of deleting it", async () => {
   assert.equal(body.ok, true);
   assert.deepEqual(rpcCalls.find((item) => item.method === "UpdateConversation")?.body, { conversationId: RAN, annotations: { archived: true } });
   assert.ok(!rpcCalls.some((item) => item.method === "DeleteConversation"));
+});
+
+test("canonicalDirectory resolves linked git worktrees to the main repo, leaving submodules alone", () => {
+  const root = mkdtempSync(join(tmpdir(), "agb-wt-"));
+  try {
+    const mainRepo = join(root, "flat-render");
+    const wtGitDir = join(mainRepo, ".git", "worktrees", "feature-x");
+    const wtDir = join(root, "worktrees", "flat-render", "feature-x");
+    mkdirSync(wtGitDir, { recursive: true });
+    mkdirSync(join(wtDir, "src"), { recursive: true });
+    writeFileSync(join(wtGitDir, "commondir"), "../..\n");
+    writeFileSync(join(wtDir, ".git"), `gitdir: ${wtGitDir}\n`);
+    assert.equal(canonicalDirectory(wtDir), mainRepo);
+    assert.equal(canonicalDirectory(join(wtDir, "src")), mainRepo);
+    // Main repo itself stays unchanged.
+    assert.equal(canonicalDirectory(mainRepo), mainRepo);
+    // Submodule (.git file with no commondir) stays unchanged.
+    const submod = join(mainRepo, "vendor", "lib");
+    const submodGitDir = join(mainRepo, ".git", "modules", "lib");
+    mkdirSync(submod, { recursive: true });
+    mkdirSync(submodGitDir, { recursive: true });
+    writeFileSync(join(submod, ".git"), `gitdir: ${submodGitDir}\n`);
+    assert.equal(canonicalDirectory(submod), submod);
+    // Deleted Claude worktree path still maps back to the parent repo.
+    assert.equal(
+      canonicalDirectory(join(root, "missing", ".claude", "worktrees", "abc-123")),
+      join(root, "missing")
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a second bridge for the same app data exits instead of double-listing", async () => {

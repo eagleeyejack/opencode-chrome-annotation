@@ -25,8 +25,8 @@
 //   closeSession(sessionId)      closes the chat, or throws httpError(501, ...)
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installService, uninstallService } from "./bridge-service.mjs";
 
@@ -207,12 +207,61 @@ async function handleAnnotation(adapter, log, body) {
   log(`annotation delivered sessionId=${sessionId} tabId=${tabId}`);
 }
 
+// Maps a linked git worktree (e.g. ~/.gemini/antigravity/worktrees/<repo>/<branch>
+// or <repo>/.claude/worktrees/<name>) back to its main repository root so chats
+// across worktrees and agents group under the same project. Submodules have a
+// .git file without a commondir file and are left untouched.
+export function canonicalDirectory(dir) {
+  if (typeof dir !== "string" || !dir)
+    return "";
+  let current = dir;
+  while (true) {
+    const dotGit = join(current, ".git");
+    let stat;
+    try {
+      stat = statSync(dotGit);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current)
+        break;
+      current = parent;
+      continue;
+    }
+    if (stat.isDirectory())
+      return dir;
+    if (stat.isFile()) {
+      try {
+        const match = readFileSync(dotGit, "utf-8").match(/^gitdir:\s*(.+)$/m);
+        if (!match)
+          return dir;
+        const gitdir = resolve(current, match[1].trim());
+        const common = readFileSync(join(gitdir, "commondir"), "utf-8").trim();
+        if (!common)
+          return dir;
+        const commonDir = resolve(gitdir, common);
+        return basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+      } catch {
+        return dir;
+      }
+    }
+    return dir;
+  }
+  const claudeWorktree = dir.match(/^(.+)[/\\]\.claude[/\\]worktrees[/\\][^/\\]+(?:[/\\].*)?$/);
+  return claudeWorktree ? claudeWorktree[1] : dir;
+}
+
 async function route(adapter, log, req, url, port) {
   if (req.method === "GET" && url.pathname === "/status")
     return { app: APP_ID, agent: adapter.agent, version: adapter.version, port, pid: process.pid, ...adapter.identity };
   if (req.method === "GET" && url.pathname === "/sessions") {
     const sessions = await adapter.listSessions();
-    return { sessions: sessions.map((session) => ({ ...session, agent: adapter.agent })) };
+    return {
+      sessions: sessions.map((session) => ({
+        ...session,
+        directory: canonicalDirectory(session.directory),
+        agent: adapter.agent
+      }))
+    };
   }
   if (req.method === "POST" && url.pathname === "/claim") {
     const body = await readJson(req);
