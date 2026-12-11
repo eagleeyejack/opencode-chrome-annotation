@@ -18,7 +18,7 @@ Components:
 2. **Extension** (`extension/`) - discovers plugin instances on localhost ports and sends annotation payloads
 3. **Agent bridges** - standalone Node servers speaking the same HTTP contract, one per agent, built on `bridge-core.mjs` (HTTP contract, request guards, screenshots, port binding) and `bridge-service.mjs` (`--install` / `--uninstall` across macOS LaunchAgent, Windows HKCU Run entry started through WMI, and Linux systemd user service). The package `bin` is `cli.mjs`, which picks the bridge from its first argument (`npx opencode-annotate <bridge> [--install | --uninstall]`, defaulting to the Claude Code bridge)
    - **Claude Code bridge** (`claude-bridge.mjs`) - lists live Claude Code sessions from its registry and delivers through Claude Code's cross-session socket
-   - **Antigravity bridge** (`antigravity-bridge.mjs`) - finds the running Antigravity language server from `~/.gemini/antigravity/daemon/hub_*.json`, lists conversations through its `ConversationService`, delivers with `agentapi send-message` and closes a chat by archiving it. Not advertised yet: it stays undocumented until the extension release that labels Antigravity chats ships
+   - **Antigravity bridge** (`antigravity-bridge.mjs`) - finds the running Antigravity language server from `~/.gemini/antigravity/daemon/hub_*.json`, lists conversations through its `ConversationService` (resolving workspace directories via `agentapi get-conversation-metadata`), delivers with `agentapi send-message` and closes a chat by archiving it
 
 ## Build & Run Commands
 

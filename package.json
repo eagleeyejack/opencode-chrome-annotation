@@ -1,7 +1,7 @@
 {
   "name": "opencode-annotate",
-  "version": "2.2.0",
-  "description": "Annotate webpages in Chrome and send screenshots + element context to your OpenCode or Claude Code session. Works on OpenCode 1 and OpenCode 2, and on Claude Code through the bundled bridge. Fork of JodusNodus/opencode-chrome-annotation.",
+  "version": "2.3.0",
+  "description": "Annotate webpages in Chrome and send screenshots + element context to your OpenCode, Claude Code, or Antigravity session. Works on OpenCode 1 and OpenCode 2, and on Claude Code and Antigravity through the bundled bridges. Fork of JodusNodus/opencode-chrome-annotation.",
   "type": "module",
   "main": "./dist/plugin.js",
   "bin": {
@@ -42,7 +42,8 @@
     "chrome",
     "plugin",
     "localhost",
-    "claude-code"
+    "claude-code",
+    "antigravity"
   ],
   "author": "Benjamin Shafii",
   "license": "GPL-3.0-only",
