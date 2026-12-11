@@ -2,7 +2,10 @@
 // pure builders, so every platform's output is checked on any OS.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { installDir, launchdPlist, systemdUnit, windowsCommandLine, windowsLauncher } from "./bridge-service.mjs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installDir, launchdPlist, removeFiles, systemdUnit, windowsCommandLine, windowsLauncher } from "./bridge-service.mjs";
 
 test("installDir picks the per-platform data folder", () => {
   assert.equal(installDir("darwin", {}, "/Users/a"), "/Users/a/Library/Application Support/opencode-annotate");
@@ -63,4 +66,23 @@ test("systemd unit quotes paths, escapes % and restarts on failure", () => {
   assert.match(unit, /^Environment="CLAUDE_CONFIG_DIR=\/home\/a\/\.claude-work"$/m);
   assert.match(unit, /^Restart=on-failure$/m);
   assert.match(unit, /^WantedBy=default\.target$/m);
+});
+
+test("removeFiles keeps shared core/service while another bridge is installed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-svc-"));
+  try {
+    for (const file of ["claude-bridge.mjs", "antigravity-bridge.mjs", "bridge-core.mjs", "bridge-service.mjs"])
+      writeFileSync(join(dir, file), "");
+    removeFiles({ files: ["/src/antigravity-bridge.mjs", "/src/bridge-core.mjs", "/src/bridge-service.mjs"] }, dir);
+    assert.equal(existsSync(join(dir, "antigravity-bridge.mjs")), false);
+    assert.equal(existsSync(join(dir, "claude-bridge.mjs")), true);
+    assert.equal(existsSync(join(dir, "bridge-core.mjs")), true);
+    assert.equal(existsSync(join(dir, "bridge-service.mjs")), true);
+    removeFiles({ files: ["/src/claude-bridge.mjs", "/src/bridge-core.mjs", "/src/bridge-service.mjs"] }, dir);
+    assert.equal(existsSync(join(dir, "claude-bridge.mjs")), false);
+    assert.equal(existsSync(join(dir, "bridge-core.mjs")), false);
+    assert.equal(existsSync(join(dir, "bridge-service.mjs")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -22,7 +22,7 @@
 //                  its own shell), which would make the service exit at once
 //   isRunning()    true once the bridge answers, so install can confirm it
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -47,8 +47,16 @@ function copyFiles(spec, dir) {
   return join(dir, basename(spec.files[0]));
 }
 
-function removeFiles(spec, dir) {
-  for (const file of spec.files)
+// Only drop shared modules (files[1..]) once the last bridge in dir is gone.
+export function removeFiles(spec, dir) {
+  rmSync(join(dir, basename(spec.files[0])), { force: true });
+  let others = [];
+  try {
+    others = readdirSync(dir).filter((file) => file.endsWith("-bridge.mjs"));
+  } catch {}
+  if (others.length)
+    return;
+  for (const file of spec.files.slice(1))
     rmSync(join(dir, basename(file)), { force: true });
 }
 
@@ -175,10 +183,11 @@ function psString(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
-// Stops the launcher and bridge started from the installed copy, so a
-// reinstall runs the new one and uninstall leaves nothing behind.
-function stopWindowsBridge(dir) {
-  powershell(`Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='cmd.exe'" | Where-Object { $_.CommandLine -like ${psString(`*${dir}*`)} } | Invoke-CimMethod -MethodName Terminate | Out-Null`);
+// Stops the launcher and bridge started from the installed copy for this
+// bridge only, so a reinstall runs the new one without touching other bridges.
+function stopWindowsBridge(dir, name) {
+  const match = `*${join(dir, name)}*`;
+  powershell(`Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='cmd.exe'" | Where-Object { $_.CommandLine -like ${psString(match)} } | Invoke-CimMethod -MethodName Terminate | Out-Null`);
 }
 
 // Win32_Process.Create starts it outside this terminal's process tree, so it
@@ -195,7 +204,7 @@ function launcherPath(spec, dir) {
 
 async function installWindows(spec) {
   const dir = installDir();
-  stopWindowsBridge(dir);
+  stopWindowsBridge(dir, spec.name);
   const scriptPath = copyFiles(spec, dir);
   const logPath = join(dir, `${spec.name}.log`);
   const launcher = launcherPath(spec, dir);
@@ -211,7 +220,7 @@ async function installWindows(spec) {
 function uninstallWindows(spec) {
   const dir = installDir();
   run("reg.exe", ["delete", RUN_KEY, "/v", runValueName(spec), "/f"]);
-  stopWindowsBridge(dir);
+  stopWindowsBridge(dir, spec.name);
   removeFiles(spec, dir);
   rmSync(launcherPath(spec, dir), { force: true });
   return `${RUN_KEY}\\${runValueName(spec)}`;

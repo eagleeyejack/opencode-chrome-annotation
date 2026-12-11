@@ -13,7 +13,7 @@ This is the OpenCode plugin half of the tool, and one package works on both Open
 
 ### Paste this into your agent
 
-Install the [Chrome extension](https://chromewebstore.google.com/detail/opencode-annotate/opcdjaoejpnkalealbpjabflbejpcmjh?hl=en), then paste this into OpenCode or Claude Code and it sets up its own side:
+Install the [Chrome extension](https://chromewebstore.google.com/detail/opencode-annotate/opcdjaoejpnkalealbpjabflbejpcmjh?hl=en), then paste this into OpenCode, Claude Code, or Antigravity and it sets up its own side:
 
 ```text
 Set up opencode-annotate so the opencode-annotate Chrome extension can send annotations to you.
@@ -27,6 +27,12 @@ If you are Claude Code:
 The bridge must keep running after this chat closes. Do not start it from your own shell or as a background task in this chat: it stops when the chat ends.
 1. Run `npx opencode-annotate@latest claude-bridge --install`. On macOS, Windows and Linux it starts the bridge in the background now and at every login.
 2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest claude-bridge` from my login scripts.
+3. Check the bridge answers `/status` on 127.0.0.1, on a port from 39240 to 39260.
+
+If you are Antigravity:
+The bridge must keep running after this chat closes. Do not start it from your own shell or as a background task in this chat: it stops when the chat ends.
+1. Run `npx opencode-annotate@latest antigravity-bridge --install`. On macOS, Windows and Linux it starts the bridge in the background now and at every login.
+2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest antigravity-bridge` from my login scripts.
 3. Check the bridge answers `/status` on 127.0.0.1, on a port from 39240 to 39260.
 
 Then tell me to press Try again in the extension's side panel.
@@ -92,6 +98,28 @@ Notes:
 - A chat that skips permission prompts (`bypassPermissions`) holds incoming messages for your approval. In a terminal you get an approve dialog; the Desktop app and VS Code can't show it and drop the message after 5 minutes. To accept annotations there, set [`crossSessionInbound`](https://code.claude.com/docs/en/settings-reference#crosssessioninbound) to `accept` (this accepts messages from all your sessions).
 - Screenshots are saved to your temp folder (kept for 7 days) and Claude gets the file path.
 - The bridge reads Claude Code's per-session messaging token from `~/.claude/sessions`, so it only reaches chats owned by your user. Like the plugin, it only answers the extension, not web pages.
+
+## Antigravity
+
+The same panel can send annotations to Antigravity chats (marked with the Antigravity glyph) and archive them from the panel. No OpenCode needed.
+
+Run the bridge in the background, now and at every login (macOS, Windows, Linux):
+
+```bash
+npx opencode-annotate@latest antigravity-bridge --install
+```
+
+Remove it with:
+
+```bash
+npx opencode-annotate@latest antigravity-bridge --uninstall
+```
+
+Notes:
+
+- Lists active conversations from your running Antigravity hub, resolving each chat's workspace directory (including linked git worktrees) so chats group under the same projects as OpenCode and Claude Code.
+- Delivers annotations through Antigravity's `agentapi send-message` and archives a chat when closed from the panel.
+- Screenshots are saved to your temp folder (pruned after 7 days) and Antigravity gets the file path.
 
 ## How It Works
 
