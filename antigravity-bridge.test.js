@@ -205,7 +205,17 @@ test("delivers an annotation through agentapi send-message", async () => {
       annotation: {
         comment: "Keep the CTA still",
         page: { title: "Pricing", url: "https://example.com" },
-        element: { selector: "#cta", tag: "button" },
+        viewport: { width: 1440, height: 900, devicePixelRatio: 2, scrollX: 0, scrollY: 120, colorScheme: "dark" },
+        element: {
+          selector: "#cta",
+          tag: "button",
+          component: "PricingPage > Hero > PrimaryButton",
+          source: "src/components/PrimaryButton.tsx:18",
+          html: "<button id=\"cta\" class=\"btn primary\" data-testid=\"hero-cta\">",
+          attributes: { "data-testid": "hero-cta", type: "button" },
+          state: ["aria-pressed=true"],
+          styles: { display: "inline-flex", color: "rgb(255, 255, 255)", padding: "8px 16px" }
+        },
         screenshot: { dataUrl: "data:image/png;base64,iVBORw0KGgo=" }
       }
     }
@@ -221,7 +231,16 @@ test("delivers an annotation through agentapi send-message", async () => {
   const text = content.join("\n");
   assert.match(text, /^Browser annotation from Chrome/);
   assert.match(text, /Tab ID: 7/);
+  assert.match(text, /Viewport: width=1440 height=900 devicePixelRatio=2 scroll=0,120 theme=dark/);
   assert.match(text, /Selector: #cta/);
+  assert.match(text, /Component: PricingPage > Hero > PrimaryButton/);
+  assert.match(text, /Source: src\/components\/PrimaryButton\.tsx:18/);
+  assert.match(text, /HTML: <button id="cta" class="btn primary" data-testid="hero-cta">/);
+  assert.match(text, /Attributes: data-testid=hero-cta, type=button/);
+  assert.match(text, /State: aria-pressed=true/);
+  assert.match(text, /Styles: display: inline-flex; color: rgb\(255, 255, 255\); padding: 8px 16px/);
+  assert.doesNotMatch(text, /^Role:/m);
+  assert.doesNotMatch(text, /^Aria label:/m);
   const screenshot = text.match(/Screenshot: (.+\.png)$/)?.[1];
   assert.ok(screenshot, "prompt names the saved screenshot");
   assert.deepEqual(readFileSync(screenshot), Buffer.from("iVBORw0KGgo=", "base64"));

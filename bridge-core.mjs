@@ -48,36 +48,67 @@ export function createLogger(name) {
   return (...args) => console.error(`[${name}]`, ...args);
 }
 
-// Mirrors buildAnnotationPrompt in src/plugin.ts so every agent receives the
-// same payload shape OpenCode sessions get.
+// Mirrors buildAnnotationPrompt in src/plugin.ts and v2/index.js so every
+// agent receives the same compact payload shape. Empty fields are omitted.
 export function buildAnnotationPrompt(annotation) {
   const comment = typeof annotation?.comment === "string" ? annotation.comment.trim() : "";
   const page = annotation?.page || {};
   const element = annotation?.element || {};
   const rect = element?.rect || {};
   const viewport = annotation?.viewport || {};
-  return [
+  const lines = [
     "Browser annotation from Chrome",
     "",
     "User comment:",
     comment || "(no comment provided)",
     "",
-    "Page:",
-    `Title: ${page.title || ""}`,
-    `URL: ${page.url || ""}`,
-    typeof annotation?.tabId === "number" ? `Tab ID: ${annotation.tabId}` : "Tab ID: ",
-    `Viewport: width=${viewport.width ?? ""} height=${viewport.height ?? ""} devicePixelRatio=${viewport.devicePixelRatio ?? ""}`,
-    "",
-    "Selected element:",
-    `Selector: ${element.selector || ""}`,
-    `Tag: ${element.tag || ""}`,
-    `Role: ${element.role || ""}`,
-    `Text: ${element.text || ""}`,
-    `Aria label: ${element.ariaLabel || ""}`,
-    `Rect: x=${rect.x ?? ""} y=${rect.y ?? ""} width=${rect.width ?? ""} height=${rect.height ?? ""}`,
-    "",
-    "Please inspect the screenshot and selected element metadata, then make the appropriate code change."
-  ].join("\n");
+    "Page:"
+  ];
+  const push = (label, value) => {
+    if (value !== undefined && value !== null && value !== "")
+      lines.push(`${label}: ${value}`);
+  };
+  push("Title", page.title);
+  push("URL", page.url);
+  if (typeof annotation?.tabId === "number")
+    lines.push(`Tab ID: ${annotation.tabId}`);
+  const vpParts = [];
+  if (viewport.width != null || viewport.height != null)
+    vpParts.push(`width=${viewport.width ?? ""} height=${viewport.height ?? ""}`);
+  if (viewport.devicePixelRatio != null)
+    vpParts.push(`devicePixelRatio=${viewport.devicePixelRatio}`);
+  if (viewport.scrollX || viewport.scrollY)
+    vpParts.push(`scroll=${viewport.scrollX ?? 0},${viewport.scrollY ?? 0}`);
+  if (viewport.colorScheme)
+    vpParts.push(`theme=${viewport.colorScheme}`);
+  if (vpParts.length)
+    lines.push(`Viewport: ${vpParts.join(" ")}`);
+  lines.push("", "Selected element:");
+  push("Selector", element.selector);
+  push("Component", element.component);
+  push("Source", element.source);
+  push("Tag", element.tag);
+  push("Role", element.role);
+  push("Text", element.text);
+  push("Aria label", element.ariaLabel);
+  if (element.html)
+    push("HTML", element.html);
+  else if (element.className)
+    push("Class", element.className);
+  if (element.attributes && typeof element.attributes === "object") {
+    const attrs = Object.entries(element.attributes).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join(", ");
+    push("Attributes", attrs);
+  }
+  if (Array.isArray(element.state) && element.state.length)
+    push("State", element.state.join(", "));
+  if (element.styles && typeof element.styles === "object") {
+    const styles = Object.entries(element.styles).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join("; ");
+    push("Styles", styles);
+  }
+  if (rect.x != null || rect.y != null || rect.width != null || rect.height != null)
+    lines.push(`Rect: x=${rect.x ?? ""} y=${rect.y ?? ""} width=${rect.width ?? ""} height=${rect.height ?? ""}`);
+  lines.push("", "Please inspect the screenshot and selected element metadata, then make the appropriate code change.");
+  return lines.join("\n");
 }
 
 function fileStem(value) {
@@ -376,6 +407,7 @@ async function start(adapter, log) {
     });
     if (bound) {
       boundPort = port;
+      pruneScreenshots(adapter.screenshotDir);
       log(`listening on ${HOST}:${port}`);
       return;
     }
