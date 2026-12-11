@@ -121,6 +121,11 @@ before(async () => {
   mkdirSync(join(appData, "bin"));
   const agentapi = join(appData, "bin", "agentapi");
   writeFileSync(agentapi, `#!/bin/sh
+if [ "$1" = "get-conversation-metadata" ]; then
+  printf '%s\\n' "$2" >> "${join(appData, "metadata-calls")}"
+  printf '{"response":{"conversationMetadata":{"metadata":{"workspaces":[{"workspaceFolderAbsoluteUri":"file:///tmp/demo-project"}]}}}}\\n'
+  exit 0
+fi
 printf '%s\\n' "$ANTIGRAVITY_LS_ADDRESS" "$ANTIGRAVITY_CSRF_TOKEN" "$@" > "${join(appData, "agentapi-args")}"
 printf '{"response":{"sendMessage":{"recipientId":"%s"}}}\\n' "$3"
 `);
@@ -143,13 +148,19 @@ test("status identifies the bridge", async () => {
   assert.equal(body.appDataDir, appData);
 });
 
-test("lists only chats that have run, tagged antigravity", async () => {
+test("lists only chats that have run, tagged antigravity with workspace directory cached", async () => {
   const { status, body } = await call("/sessions");
   assert.equal(status, 200);
-  assert.deepEqual(body.sessions.map((item) => [item.id, item.title, item.agent, item.status]), [
-    [RAN, "Fix the hero", "antigravity", "idle"]
+  assert.deepEqual(body.sessions.map((item) => [item.id, item.title, item.directory, item.agent, item.status]), [
+    [RAN, "Fix the hero", "/tmp/demo-project", "antigravity", "idle"]
   ]);
   assert.ok(rpcCalls.every((item) => item.csrf === CSRF));
+  // Second poll hits the in-memory directory cache instead of re-spawning agentapi.
+  const second = await call("/sessions");
+  assert.equal(second.status, 200);
+  assert.equal(second.body.sessions[0].directory, "/tmp/demo-project");
+  const calls = readFileSync(join(appData, "metadata-calls"), "utf-8").trim().split("\n");
+  assert.deepEqual(calls, [RAN]);
 });
 
 test("rejects web page origins", async () => {

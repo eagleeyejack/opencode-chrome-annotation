@@ -30,10 +30,15 @@ const daemonDir = join(appDataDir, "daemon");
 const agentapiPath = join(appDataDir, "bin", "agentapi");
 const RPC_TIMEOUT_MS = 5000;
 const SEND_TIMEOUT_MS = 15000;
+const METADATA_TIMEOUT_MS = 3000;
+const METADATA_CONCURRENCY = 8;
+const DIRECTORY_CACHE_MAX = 500;
 const LIST_PAGE_SIZE = 50;
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NOT_RUNNING = "Antigravity isn't running. Open it and try again.";
 const NOT_AVAILABLE = "That Antigravity chat is no longer available. Pick another chat and try again.";
+const directoryCache = new Map();
+const directoryInFlight = new Map();
 
 function isAlive(pid) {
   try {
@@ -122,28 +127,87 @@ function updatedAt(conversation) {
   return Date.parse(conversation?.state?.updateTime || "") || 0;
 }
 
-function toSession(conversation) {
+function toSession(conversation, directory = "") {
   return {
     id: conversation.id,
     title: conversation.annotations?.title || conversation.state?.summary || conversation.id,
-    directory: "",
+    directory,
     updatedAt: updatedAt(conversation),
     status: conversation.state?.runState === "RUN_STATE_RUNNING" ? "busy" : "idle"
   };
 }
 
-async function listSessions() {
-  let conversations;
+function uriToDirectory(uri) {
+  if (typeof uri !== "string" || !uri.startsWith("file://"))
+    return "";
   try {
-    ({ conversations = [] } = await withHub((hub) => rpc(hub, "ListConversations", { pageSize: LIST_PAGE_SIZE })));
+    return fileURLToPath(uri);
+  } catch {
+    return "";
+  }
+}
+
+function extractDirectory(output) {
+  const meta = output?.response?.conversationMetadata?.metadata;
+  const uri = meta?.workspaces?.[0]?.workspaceFolderAbsoluteUri || meta?.workspaceUris?.[0] || "";
+  return uriToDirectory(uri);
+}
+
+// Workspace paths live on conversation metadata rather than ListConversations.
+// Cache successful lookups per conversation ID (immutable creation metadata)
+// and deduplicate concurrent polls; failures fall back to "" without caching.
+function resolveDirectory(hub, conversationId) {
+  if (!CONVERSATION_ID.test(conversationId))
+    return Promise.resolve("");
+  if (directoryCache.has(conversationId))
+    return Promise.resolve(directoryCache.get(conversationId));
+  if (directoryInFlight.has(conversationId))
+    return directoryInFlight.get(conversationId);
+  const pending = runAgentapi(hub, ["get-conversation-metadata", conversationId], METADATA_TIMEOUT_MS)
+    .then((output) => {
+      const directory = extractDirectory(output);
+      if (directoryCache.size >= DIRECTORY_CACHE_MAX)
+        directoryCache.delete(directoryCache.keys().next().value);
+      directoryCache.set(conversationId, directory);
+      return directory;
+    })
+    .catch(() => "")
+    .finally(() => {
+      directoryInFlight.delete(conversationId);
+    });
+  directoryInFlight.set(conversationId, pending);
+  return pending;
+}
+
+async function resolveDirectories(hub, conversations) {
+  const directories = new Map();
+  let cursor = 0;
+  const workerCount = Math.min(METADATA_CONCURRENCY, conversations.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < conversations.length) {
+      const conversation = conversations[cursor++];
+      directories.set(conversation.id, await resolveDirectory(hub, conversation.id));
+    }
+  }));
+  return directories;
+}
+
+async function listSessions() {
+  let result;
+  try {
+    result = await withHub(async (hub) => {
+      const { conversations = [] } = await rpc(hub, "ListConversations", { pageSize: LIST_PAGE_SIZE });
+      return { hub, conversations };
+    });
   } catch (error) {
     if (error?.status === 503)
       return [];
     throw error;
   }
-  return conversations
-    .filter((conversation) => updatedAt(conversation) > 0)
-    .map(toSession)
+  const active = result.conversations.filter((conversation) => updatedAt(conversation) > 0);
+  const directories = await resolveDirectories(result.hub, active);
+  return active
+    .map((conversation) => toSession(conversation, directories.get(conversation.id) || ""))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
@@ -167,12 +231,12 @@ async function checkSession(sessionId) {
     throw new Error("That Antigravity chat hasn't started yet. Send it a message in Antigravity first, then try again.");
 }
 
-function runAgentapi(hub, args) {
+function runAgentapi(hub, args, timeout = SEND_TIMEOUT_MS) {
   if (!existsSync(agentapiPath))
     throw new Error(`Antigravity's agentapi was not found at ${agentapiPath}. Update Antigravity and try again.`);
   const env = { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken };
   return new Promise((resolve, reject) => {
-    execFile(agentapiPath, args, { env, encoding: "utf-8", timeout: SEND_TIMEOUT_MS, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+    execFile(agentapiPath, args, { env, encoding: "utf-8", timeout, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
       let output = null;
       try {
         output = JSON.parse(stdout || "null");
