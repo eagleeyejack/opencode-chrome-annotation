@@ -18,7 +18,7 @@
 // never run a turn keeps inbox messages queued without waking, so only chats
 // that have run are listed. Closing a chat archives it, which Antigravity can
 // undo, rather than deleting the transcript.
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,9 +49,20 @@ function isAlive(pid) {
   }
 }
 
-// Old discovery files outlive their server, so keep only live ones, newest
-// first. Returning all live hubs lets callers fall back when the newest entry
-// has a recycled PID or exited right before the request.
+function isAppHub(pid) {
+  if (process.platform === "win32")
+    return false;
+  try {
+    const comm = execFileSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf-8", timeout: 1000 }).trim();
+    return /language_server/i.test(comm);
+  } catch {
+    return false;
+  }
+}
+
+// Old discovery files outlive their server, so keep only live ones. Prefer
+// Antigravity.app's language_server over agy CLI hubs (whose in-memory message
+// inboxes are separate from the desktop app), newest first within each tier.
 function readHubs() {
   let files;
   try {
@@ -76,9 +87,14 @@ function readHubs() {
       continue;
     if (!isAlive(entry.pid))
       continue;
-    hubs.push({ address: `127.0.0.1:${entry.httpPort}`, csrfToken: entry.csrfToken, mtime });
+    hubs.push({
+      address: `127.0.0.1:${entry.httpPort}`,
+      csrfToken: entry.csrfToken,
+      mtime,
+      app: isAppHub(entry.pid)
+    });
   }
-  hubs.sort((a, b) => b.mtime - a.mtime);
+  hubs.sort((a, b) => Number(b.app) - Number(a.app) || b.mtime - a.mtime);
   return hubs;
 }
 
@@ -117,7 +133,12 @@ async function rpc(hub, method, body) {
   } catch {
     throw httpError(503, NOT_RUNNING);
   }
-  const payload = await response.json().catch(() => ({}));
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.includes("application/json"))
+    throw httpError(503, NOT_RUNNING);
+  const payload = await response.json().catch(() => null);
+  if (!payload || typeof payload !== "object")
+    throw httpError(503, NOT_RUNNING);
   if (!response.ok)
     throw Object.assign(new Error(payload?.message || `Antigravity ${method} failed (${response.status})`), { code: payload?.code });
   return payload;
@@ -252,17 +273,40 @@ function runAgentapi(hub, args, timeout = SEND_TIMEOUT_MS) {
   });
 }
 
+// Message inboxes live in memory inside the hub running the chat. When several
+// hubs are alive, prefer one where the chat is actively running (keeping
+// Antigravity.app's language_server ahead of CLI hubs), then fall back to the
+// first reachable hub in priority order.
+async function pickHubForSession(sessionId) {
+  const hubs = readHubs();
+  if (!hubs.length)
+    throw httpError(503, NOT_RUNNING);
+  const results = await Promise.all(hubs.map(async (hub) => {
+    try {
+      const conversation = await getConversation(hub, sessionId);
+      return { hub, conversation };
+    } catch (error) {
+      return { hub, error };
+    }
+  }));
+  const found = results.filter((entry) => entry.conversation);
+  if (found.length) {
+    const running = found.find((entry) => entry.conversation.state?.runState === "RUN_STATE_RUNNING");
+    return (running || found[0]).hub;
+  }
+  const appError = results.find((entry) => entry.error && entry.error.status !== 503)?.error;
+  throw appError || httpError(503, NOT_RUNNING);
+}
+
 // agentapi exits 0 with the accepted message echoed back; anything else means
 // it never reached the chat's inbox, so the extension keeps the annotation.
 async function deliver(sessionId, text) {
   if (!CONVERSATION_ID.test(sessionId))
     throw new Error(NOT_AVAILABLE);
-  await withHub(async (hub) => {
-    await getConversation(hub, sessionId);
-    const output = await runAgentapi(hub, ["send-message", "--title=Chrome annotation", sessionId, text]);
-    if (output?.response?.sendMessage?.recipientId !== sessionId)
-      throw new Error("Antigravity did not confirm the message. Check the chat and try again.");
-  });
+  const hub = await pickHubForSession(sessionId);
+  const output = await runAgentapi(hub, ["send-message", "--title=Chrome annotation", sessionId, text]);
+  if (output?.response?.sendMessage?.recipientId !== sessionId)
+    throw new Error("Antigravity did not confirm the message. Check the chat and try again.");
 }
 
 async function closeSession(sessionId) {

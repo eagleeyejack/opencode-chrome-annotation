@@ -24,6 +24,7 @@ const conversations = {
 
 let appData;
 let rpcServer;
+let htmlServer;
 let rpcCalls = [];
 let bridge;
 let port;
@@ -117,6 +118,17 @@ before(async () => {
   await new Promise((resolve) => closedServer.close(resolve));
   const deadHubPath = join(appData, "daemon", `hub_${deadPort}.json`);
   writeFileSync(deadHubPath, JSON.stringify({ pid: process.pid, httpPort: deadPort, csrfToken: "dead" }));
+  // A newer hub returning non-JSON (e.g. an incompatible older agy server) must
+  // also be skipped in favor of the working ConversationService hub.
+  htmlServer = createServer((_req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<!doctype html><html></html>");
+  });
+  await new Promise((resolve) => htmlServer.listen(0, "127.0.0.1", resolve));
+  const htmlHubPath = join(appData, "daemon", `hub_${htmlServer.address().port}.json`);
+  writeFileSync(htmlHubPath, JSON.stringify({ pid: process.pid, httpPort: htmlServer.address().port, csrfToken: "html" }));
+  const htmlFuture = new Date(Date.now() + 4000);
+  utimesSync(htmlHubPath, htmlFuture, htmlFuture);
   const future = new Date(Date.now() + 5000);
   utimesSync(deadHubPath, future, future);
   mkdirSync(join(appData, "bin"));
@@ -138,6 +150,7 @@ printf '{"response":{"sendMessage":{"recipientId":"%s"}}}\\n' "$3"
 after(() => {
   bridge?.child.kill();
   rpcServer?.close();
+  htmlServer?.close();
   rmSync(appData, { recursive: true, force: true });
 });
 
