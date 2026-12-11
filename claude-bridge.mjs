@@ -3,7 +3,7 @@
 // opencode-annotate Chrome extension, speaking the same HTTP contract as the
 // OpenCode plugin (see v2/index.js and bridge-core.mjs).
 //
-//   npx opencode-annotate@latest claude-bridge --install    start at login (macOS)
+//   npx opencode-annotate@latest claude-bridge --install    run in the background and at login
 //   npx opencode-annotate@latest claude-bridge --uninstall  remove it again
 //   npx opencode-annotate@latest claude-bridge              run in the foreground
 //

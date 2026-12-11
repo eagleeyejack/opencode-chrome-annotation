@@ -3,7 +3,7 @@
 // opencode-annotate Chrome extension, speaking the same HTTP contract as the
 // OpenCode plugin (see v2/index.js and bridge-core.mjs).
 //
-//   npx opencode-annotate@latest antigravity-bridge --install    start at login (macOS)
+//   npx opencode-annotate@latest antigravity-bridge --install    run in the background and at login
 //   npx opencode-annotate@latest antigravity-bridge --uninstall  remove it again
 //   npx opencode-annotate@latest antigravity-bridge              run in the foreground
 //
@@ -44,14 +44,15 @@ function isAlive(pid) {
   }
 }
 
-// Old discovery files outlive their server, so keep only live ones and prefer
-// the newest when several are running.
-function readHub() {
+// Old discovery files outlive their server, so keep only live ones, newest
+// first. Returning all live hubs lets callers fall back when the newest entry
+// has a recycled PID or exited right before the request.
+function readHubs() {
   let files;
   try {
     files = readdirSync(daemonDir);
   } catch {
-    return null;
+    return [];
   }
   const hubs = [];
   for (const file of files) {
@@ -59,8 +60,10 @@ function readHub() {
       continue;
     const path = join(daemonDir, file);
     let entry;
+    let mtime;
     try {
       entry = JSON.parse(readFileSync(path, "utf-8"));
+      mtime = statSync(path).mtimeMs;
     } catch {
       continue;
     }
@@ -68,17 +71,29 @@ function readHub() {
       continue;
     if (!isAlive(entry.pid))
       continue;
-    hubs.push({ address: `127.0.0.1:${entry.httpPort}`, csrfToken: entry.csrfToken, mtime: statSync(path).mtimeMs });
+    hubs.push({ address: `127.0.0.1:${entry.httpPort}`, csrfToken: entry.csrfToken, mtime });
   }
   hubs.sort((a, b) => b.mtime - a.mtime);
-  return hubs[0] || null;
+  return hubs;
 }
 
-function requireHub() {
-  const hub = readHub();
-  if (!hub)
+async function withHub(fn) {
+  const hubs = readHubs();
+  if (!hubs.length)
     throw httpError(503, NOT_RUNNING);
-  return hub;
+  let lastUnreachable = null;
+  for (const hub of hubs) {
+    try {
+      return await fn(hub);
+    } catch (error) {
+      if (error?.status === 503) {
+        lastUnreachable = error;
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastUnreachable || httpError(503, NOT_RUNNING);
 }
 
 async function rpc(hub, method, body) {
@@ -118,10 +133,14 @@ function toSession(conversation) {
 }
 
 async function listSessions() {
-  const hub = readHub();
-  if (!hub)
-    return [];
-  const { conversations = [] } = await rpc(hub, "ListConversations", { pageSize: LIST_PAGE_SIZE });
+  let conversations;
+  try {
+    ({ conversations = [] } = await withHub((hub) => rpc(hub, "ListConversations", { pageSize: LIST_PAGE_SIZE })));
+  } catch (error) {
+    if (error?.status === 503)
+      return [];
+    throw error;
+  }
   return conversations
     .filter((conversation) => updatedAt(conversation) > 0)
     .map(toSession)
@@ -141,7 +160,7 @@ async function getConversation(hub, sessionId) {
 }
 
 async function checkSession(sessionId) {
-  const conversation = await getConversation(requireHub(), sessionId);
+  const conversation = await withHub((hub) => getConversation(hub, sessionId));
   if (conversation.annotations?.archived)
     throw new Error(NOT_AVAILABLE);
   if (!updatedAt(conversation))
@@ -153,15 +172,17 @@ function runAgentapi(hub, args) {
     throw new Error(`Antigravity's agentapi was not found at ${agentapiPath}. Update Antigravity and try again.`);
   const env = { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken };
   return new Promise((resolve, reject) => {
-    execFile(agentapiPath, args, { env, encoding: "utf-8", timeout: SEND_TIMEOUT_MS, maxBuffer: 1 << 20 }, (error, stdout) => {
+    execFile(agentapiPath, args, { env, encoding: "utf-8", timeout: SEND_TIMEOUT_MS, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
       let output = null;
       try {
         output = JSON.parse(stdout || "null");
       } catch {}
       if (output?.error)
         return reject(new Error(`Antigravity refused the message: ${output.error}`));
-      if (error)
-        return reject(new Error(`Could not reach Antigravity: ${error.message}`));
+      if (error) {
+        const detail = (stderr || "").trim() || (error.killed ? "timed out" : error.code || "send failed");
+        return reject(new Error(`Could not reach Antigravity: ${detail}`));
+      }
       resolve(output);
     });
   });
@@ -170,18 +191,21 @@ function runAgentapi(hub, args) {
 // agentapi exits 0 with the accepted message echoed back; anything else means
 // it never reached the chat's inbox, so the extension keeps the annotation.
 async function deliver(sessionId, text) {
-  const hub = requireHub();
   if (!CONVERSATION_ID.test(sessionId))
     throw new Error(NOT_AVAILABLE);
-  const output = await runAgentapi(hub, ["send-message", "--title=Chrome annotation", sessionId, text]);
-  if (output?.response?.sendMessage?.recipientId !== sessionId)
-    throw new Error("Antigravity did not confirm the message. Check the chat and try again.");
+  await withHub(async (hub) => {
+    await getConversation(hub, sessionId);
+    const output = await runAgentapi(hub, ["send-message", "--title=Chrome annotation", sessionId, text]);
+    if (output?.response?.sendMessage?.recipientId !== sessionId)
+      throw new Error("Antigravity did not confirm the message. Check the chat and try again.");
+  });
 }
 
 async function closeSession(sessionId) {
-  const hub = requireHub();
-  await getConversation(hub, sessionId);
-  await rpc(hub, "UpdateConversation", { conversationId: sessionId, annotations: { archived: true } });
+  await withHub(async (hub) => {
+    await getConversation(hub, sessionId);
+    await rpc(hub, "UpdateConversation", { conversationId: sessionId, annotations: { archived: true } });
+  });
 }
 
 export const adapter = {

@@ -24,8 +24,9 @@ If you are OpenCode:
 3. Tell me to restart OpenCode.
 
 If you are Claude Code:
-1. On macOS, run `npx opencode-annotate@latest claude-bridge --install`. It starts the bridge now and at every login.
-2. On Linux, tell me to run `npx opencode-annotate@latest claude-bridge` in a terminal and leave it open.
+The bridge must keep running after this chat closes. Do not start it from your own shell or as a background task in this chat: it stops when the chat ends.
+1. Run `npx opencode-annotate@latest claude-bridge --install`. On macOS, Windows and Linux it starts the bridge in the background now and at every login.
+2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest claude-bridge` from my login scripts.
 3. Check the bridge answers `/status` on 127.0.0.1, on a port from 39240 to 39260.
 
 Then tell me to press Try again in the extension's side panel.
@@ -63,19 +64,27 @@ Then install the Chrome extension from the [Chrome Web Store](https://chromewebs
 
 The same panel can send annotations to running Claude Code chats. The `opencode-annotate` package ships a small bridge that lists every live Claude Code session next to your OpenCode ones (marked with the Claude glyph) and delivers each annotation into the chat you pick through Claude Code's [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) (Claude Code 2.1.224 or later). No OpenCode needed.
 
-Start the bridge at login (macOS):
+Run the bridge in the background, now and at every login (macOS, Windows, Linux):
 
 ```bash
 npx opencode-annotate@latest claude-bridge --install
 ```
 
-That copies the bridge to `~/Library/Application Support/opencode-annotate/`, adds `~/Library/LaunchAgents/com.opencode-annotate.claude-bridge.plist` pinned to the `node` you ran it with, and logs to `~/Library/Logs/claude-bridge.log`. Run it again after switching Node versions. Remove it with:
+It copies the bridge out of the npx cache, pins it to the `node` you ran it with, and registers it with the system, so it keeps running after the terminal or agent chat that ran it closes:
+
+| | Login entry | Bridge copy | Log |
+|---|---|---|---|
+| macOS | `~/Library/LaunchAgents/com.opencode-annotate.claude-bridge.plist` | `~/Library/Application Support/opencode-annotate/` | `~/Library/Logs/claude-bridge.log` |
+| Windows | `opencode-annotate-claude-bridge` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed, runs without a window, Windows 10 1809 or later) | `%LOCALAPPDATA%\opencode-annotate\` | `%LOCALAPPDATA%\opencode-annotate\claude-bridge.log` |
+| Linux | systemd user service `opencode-annotate-claude-bridge.service` | `~/.local/share/opencode-annotate/` | `journalctl --user -u opencode-annotate-claude-bridge` |
+
+Run it again after switching Node versions. Remove it with:
 
 ```bash
 npx opencode-annotate@latest claude-bridge --uninstall
 ```
 
-On Linux, or to try it without installing, run `npx opencode-annotate@latest claude-bridge` in a terminal and leave it open.
+To try it without installing, run `npx opencode-annotate@latest claude-bridge` in a terminal and leave it open. It stops when that terminal closes.
 
 Notes:
 

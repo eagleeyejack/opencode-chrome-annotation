@@ -5,7 +5,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer, request } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -108,6 +108,16 @@ before(async () => {
     httpPort: rpcServer.address().port,
     csrfToken: CSRF
   }));
+  // A newer hub file whose PID is alive (e.g. recycled) but whose port isn't
+  // listening must fall back to the next live hub.
+  const closedServer = createServer();
+  await new Promise((resolve) => closedServer.listen(0, "127.0.0.1", resolve));
+  const deadPort = closedServer.address().port;
+  await new Promise((resolve) => closedServer.close(resolve));
+  const deadHubPath = join(appData, "daemon", `hub_${deadPort}.json`);
+  writeFileSync(deadHubPath, JSON.stringify({ pid: process.pid, httpPort: deadPort, csrfToken: "dead" }));
+  const future = new Date(Date.now() + 5000);
+  utimesSync(deadHubPath, future, future);
   mkdirSync(join(appData, "bin"));
   const agentapi = join(appData, "bin", "agentapi");
   writeFileSync(agentapi, `#!/bin/sh
@@ -185,11 +195,31 @@ test("delivers an annotation through agentapi send-message", async () => {
   assert.equal(recipient, RAN);
   const text = content.join("\n");
   assert.match(text, /^Browser annotation from Chrome/);
+  assert.match(text, /Tab ID: 7/);
   assert.match(text, /Selector: #cta/);
   const screenshot = text.match(/Screenshot: (.+\.png)$/)?.[1];
   assert.ok(screenshot, "prompt names the saved screenshot");
   assert.deepEqual(readFileSync(screenshot), Buffer.from("iVBORw0KGgo=", "base64"));
   rmSync(screenshot);
+});
+
+test("agentapi non-JSON failure reports stderr without echoing the prompt", async () => {
+  const agentapi = join(appData, "bin", "agentapi");
+  const original = readFileSync(agentapi, "utf-8");
+  writeFileSync(agentapi, "#!/bin/sh\necho 'inbox unavailable' >&2\nexit 1\n");
+  chmodSync(agentapi, 0o755);
+  try {
+    const { status, body } = await call("/annotation", {
+      method: "POST",
+      body: { tabId: 7, sessionId: RAN, annotation: { comment: "secret-prompt-text" } }
+    });
+    assert.equal(status, 400);
+    assert.match(body.error, /inbox unavailable/);
+    assert.doesNotMatch(body.error, /secret-prompt-text/);
+  } finally {
+    writeFileSync(agentapi, original);
+    chmodSync(agentapi, 0o755);
+  }
 });
 
 test("close archives the chat instead of deleting it", async () => {

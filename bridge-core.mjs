@@ -1,6 +1,6 @@
 // bridge-core.mjs - the parts every agent bridge shares: the HTTP contract the
 // opencode-annotate Chrome extension speaks (see v2/index.js), the request
-// guards, screenshot handling, port binding and the macOS LaunchAgent install.
+// guards, screenshot handling, port binding and login-service install.
 //
 // Each bridge (claude-bridge.mjs, antigravity-bridge.mjs) is an adapter that
 // knows how to list its agent's chats and deliver a message into one, and
@@ -25,11 +25,10 @@
 //   closeSession(sessionId)      closes the chat, or throws httpError(501, ...)
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { installService, uninstallService } from "./bridge-service.mjs";
 
 export const APP_ID = "opencode-chrome-annotation";
 const PORT_START = 39240;
@@ -39,6 +38,7 @@ const BODY_LIMIT = 10 * 1024 * 1024;
 const SCREENSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const IMAGE_TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
 const CORE_PATH = fileURLToPath(import.meta.url);
+const SERVICE_PATH = fileURLToPath(new URL("./bridge-service.mjs", import.meta.url));
 
 export function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -200,7 +200,7 @@ async function handleAnnotation(adapter, log, body) {
   if (!annotation || typeof annotation !== "object")
     throw new Error("annotation is required");
   await adapter.checkSession(sessionId);
-  let text = buildAnnotationPrompt(annotation);
+  let text = buildAnnotationPrompt({ ...annotation, tabId: annotation.tabId ?? tabId });
   if (annotation.screenshot?.dataUrl)
     text += `\n\nScreenshot: ${saveScreenshot(adapter.screenshotDir, annotation)}`;
   await adapter.deliver(sessionId, text);
@@ -313,8 +313,17 @@ async function start(adapter, log) {
   const server = createBridgeServer(adapter, log, () => boundPort);
   for (let port = PORT_START; port <= PORT_END; port++) {
     const bound = await new Promise((resolve) => {
-      server.once("error", () => resolve(false));
-      server.listen(port, HOST, () => resolve(true));
+      const onError = () => {
+        server.off("listening", onListening);
+        resolve(false);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        resolve(true);
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(port, HOST);
     });
     if (bound) {
       boundPort = port;
@@ -325,111 +334,34 @@ async function start(adapter, log) {
   throw new Error(`All ports ${PORT_START}-${PORT_END} are busy`);
 }
 
-function launchLabel(adapter) {
-  return `com.opencode-annotate.${adapter.name}`;
-}
-
-function launchAgentPath(adapter) {
-  return join(homedir(), "Library", "LaunchAgents", `${launchLabel(adapter)}.plist`);
-}
-
-// npx runs us from a cache folder npm may clear, so the LaunchAgent runs a
-// copy kept here instead: the adapter plus this core, no other dependencies.
-function installDir() {
-  return join(homedir(), "Library", "Application Support", "opencode-annotate");
-}
-
-function xml(value) {
-  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function launchctl(args) {
-  return spawnSync("launchctl", args, { encoding: "utf-8" });
-}
-
-function plistEnv(env) {
-  const entries = Object.entries(env).filter(([, value]) => value);
-  if (!entries.length)
-    return "";
-  const lines = entries.map(([key, value]) => `    <key>${xml(key)}</key>\n    <string>${xml(value)}</string>`);
-  return `  <key>EnvironmentVariables</key>\n  <dict>\n${lines.join("\n")}\n  </dict>\n`;
-}
-
-async function install(adapter) {
-  if (process.platform !== "darwin")
-    throw new Error(`--install sets up a macOS LaunchAgent. On other systems, run \`npx opencode-annotate@latest ${adapter.name}\` from your login scripts.`);
-  const label = launchLabel(adapter);
-  const plistPath = launchAgentPath(adapter);
-  const logPath = join(homedir(), "Library", "Logs", `${adapter.name}.log`);
-  const dir = installDir();
-  const scriptPath = join(dir, basename(adapter.scriptPath));
-  mkdirSync(dir, { recursive: true });
-  copyFileSync(CORE_PATH, join(dir, basename(CORE_PATH)));
-  copyFileSync(adapter.scriptPath, scriptPath);
-  // launchd has no shell PATH (nvm, Homebrew), so pin the node binary running us.
-  const args = [process.execPath, scriptPath];
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${label}</string>
-  <key>ProgramArguments</key>
-  <array>
-${args.map((arg) => `    <string>${xml(arg)}</string>`).join("\n")}
-  </array>
-${plistEnv(adapter.installEnv)}  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>StandardErrorPath</key>
-  <string>${xml(logPath)}</string>
-  <key>StandardOutPath</key>
-  <string>${xml(logPath)}</string>
-</dict>
-</plist>
-`;
-  mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
-  writeFileSync(plistPath, plist);
-  const domain = `gui/${process.getuid()}`;
-  const service = `${domain}/${label}`;
-  launchctl(["bootout", service]); // fails harmlessly when not loaded
-  // bootout returns before the old job is gone; bootstrapping too soon fails
-  // with "5: Input/output error", so wait for it to unload, then retry.
-  for (let i = 0; i < 50 && launchctl(["print", service]).status === 0; i++)
-    await sleep(100);
-  let result = launchctl(["bootstrap", domain, plistPath]);
-  for (let attempt = 0; attempt < 5 && result.status !== 0; attempt++) {
-    await sleep(500);
-    result = launchctl(["bootstrap", domain, plistPath]);
-  }
-  if (result.status !== 0)
-    throw new Error(`launchctl bootstrap failed: ${(result.stderr || result.stdout).trim()}`);
-  console.log(`Installed ${plistPath}`);
-  console.log(`Runs ${scriptPath} with ${process.execPath}`);
-  console.log(`The bridge now starts at login. Log: ${logPath}`);
-  console.log(`Remove it with: npx opencode-annotate@latest ${adapter.name} --uninstall`);
-}
-
-function uninstall(adapter) {
-  const plistPath = launchAgentPath(adapter);
-  const dir = installDir();
-  launchctl(["bootout", `gui/${process.getuid()}/${launchLabel(adapter)}`]);
-  rmSync(plistPath, { force: true });
-  rmSync(join(dir, basename(adapter.scriptPath)), { force: true });
-  // The core is shared; keep it while another installed bridge still needs it.
-  let others = [];
+// Stops a bridge for the same identity, wherever it was started from.
+async function stopRunningBridge(adapter) {
+  const running = await findRunningBridge(adapter);
+  if (!running?.pid)
+    return;
   try {
-    others = readdirSync(dir).filter((file) => file.endsWith("-bridge.mjs"));
-  } catch {}
-  if (!others.length && existsSync(join(dir, basename(CORE_PATH))))
-    rmSync(join(dir, basename(CORE_PATH)), { force: true });
-  console.log(`Removed ${plistPath} and the installed bridge`);
+    process.kill(running.pid);
+  } catch {
+    return;
+  }
+  for (let i = 0; i < 20; i++) {
+    try {
+      process.kill(running.pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+function serviceSpec(adapter) {
+  return {
+    name: adapter.name,
+    files: [adapter.scriptPath, CORE_PATH, SERVICE_PATH],
+    env: adapter.installEnv,
+    stopRunning: () => stopRunningBridge(adapter),
+    isRunning: async () => Boolean(await findRunningBridge(adapter))
+  };
 }
 
 // Accept both `<name>.mjs --install` and the package bin form
@@ -440,9 +372,9 @@ export async function runBridge(adapter, argv) {
     args.shift();
   const command = args[0];
   if (command === "--install")
-    await install(adapter);
+    await installService(serviceSpec(adapter));
   else if (command === "--uninstall")
-    uninstall(adapter);
+    uninstallService(serviceSpec(adapter));
   else if (command === undefined)
     await start(adapter, createLogger(adapter.name));
   else {
