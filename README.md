@@ -25,14 +25,14 @@ If you are OpenCode:
 
 If you are Claude Code:
 The bridge must keep running after this chat closes. Do not start it from your own shell or as a background task in this chat: it stops when the chat ends.
-1. Run `npx opencode-annotate@latest claude-bridge --install`. On macOS, Windows and Linux it starts the bridge in the background now and at every login.
-2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest claude-bridge` from my login scripts.
+1. Run `npx opencode-annotate@latest bridge --install`. On macOS, Windows and Linux it starts the unified bridge (covering Claude Code and Antigravity) in the background now and at every login.
+2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest bridge` from my login scripts.
 3. Check the bridge answers `/status` on 127.0.0.1, on a port from 39240 to 39260.
 
 If you are Antigravity:
 The bridge must keep running after this chat closes. Do not start it from your own shell or as a background task in this chat: it stops when the chat ends.
-1. Run `npx opencode-annotate@latest antigravity-bridge --install`. On macOS, Windows and Linux it starts the bridge in the background now and at every login.
-2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest antigravity-bridge` from my login scripts.
+1. Run `npx opencode-annotate@latest bridge --install`. On macOS, Windows and Linux it starts the unified bridge (covering Antigravity and Claude Code) in the background now and at every login.
+2. If that fails (for example Linux without systemd), tell me why and ask me to run `npx opencode-annotate@latest bridge` from my login scripts.
 3. Check the bridge answers `/status` on 127.0.0.1, on a port from 39240 to 39260.
 
 Then tell me to press Try again in the extension's side panel.
@@ -66,60 +66,37 @@ No version pin is needed on either. If you'd rather stay on the old OpenCode 1 b
 
 Then install the Chrome extension from the [Chrome Web Store](https://chromewebstore.google.com/detail/opencode-annotate/opcdjaoejpnkalealbpjabflbejpcmjh?hl=en). The extension source lives at [eagleeyejack/opencode-chrome-annotation-extension](https://github.com/eagleeyejack/opencode-chrome-annotation-extension).
 
-## Claude Code
+## Claude Code & Antigravity (Unified Bridge)
 
-The same panel can send annotations to running Claude Code chats. The `opencode-annotate` package ships a small bridge that lists every live Claude Code session next to your OpenCode ones (marked with the Claude glyph) and delivers each annotation into the chat you pick through Claude Code's [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) (Claude Code 2.1.224 or later). No OpenCode needed.
+The same panel can send annotations to running Claude Code and Antigravity chats alongside OpenCode. The `opencode-annotate` package ships one unified bridge that auto-detects both Claude Code and Antigravity sessions, lists them in the panel with their agent glyphs, and routes each annotation (or Antigravity archive request) to the right backend. No OpenCode needed.
 
-Run the bridge in the background, now and at every login (macOS, Windows, Linux):
+Run the unified bridge in the background, now and at every login (macOS, Windows, Linux):
 
 ```bash
-npx opencode-annotate@latest claude-bridge --install
+npx opencode-annotate@latest bridge --install
 ```
 
-It copies the bridge out of the npx cache, pins it to the `node` you ran it with, and registers it with the system, so it keeps running after the terminal or agent chat that ran it closes:
+It copies the bridge out of the npx cache, pins it to the `node` you ran it with, and registers it with the system, so it keeps running after the terminal or agent chat that ran it closes (and automatically migrates any older per-agent `claude-bridge` or `antigravity-bridge` login entries):
 
 | | Login entry | Bridge copy | Log |
 |---|---|---|---|
-| macOS | `~/Library/LaunchAgents/com.opencode-annotate.claude-bridge.plist` | `~/Library/Application Support/opencode-annotate/` | `~/Library/Logs/claude-bridge.log` |
-| Windows | `opencode-annotate-claude-bridge` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed, runs without a window, Windows 10 1809 or later) | `%LOCALAPPDATA%\opencode-annotate\` | `%LOCALAPPDATA%\opencode-annotate\claude-bridge.log` |
-| Linux | systemd user service `opencode-annotate-claude-bridge.service` | `~/.local/share/opencode-annotate/` | `journalctl --user -u opencode-annotate-claude-bridge` |
+| macOS | `~/Library/LaunchAgents/com.opencode-annotate.bridge.plist` | `~/Library/Application Support/opencode-annotate/` | `~/Library/Logs/bridge.log` |
+| Windows | `opencode-annotate-bridge` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed, runs without a window, Windows 10 1809 or later) | `%LOCALAPPDATA%\opencode-annotate\` | `%LOCALAPPDATA%\opencode-annotate\bridge.log` |
+| Linux | systemd user service `opencode-annotate-bridge.service` | `~/.local/share/opencode-annotate/` | `journalctl --user -u opencode-annotate-bridge` |
 
-Run it again after switching Node versions. Remove it with:
+Run it again after switching Node versions. Legacy `claude-bridge --install` and `antigravity-bridge --install` commands also upgrade to the unified bridge automatically. Remove it with:
 
 ```bash
-npx opencode-annotate@latest claude-bridge --uninstall
+npx opencode-annotate@latest bridge --uninstall
 ```
 
-To try it without installing, run `npx opencode-annotate@latest claude-bridge` in a terminal and leave it open. It stops when that terminal closes.
+To try it without installing, run `npx opencode-annotate@latest bridge` in a terminal and leave it open. It stops when that terminal closes.
 
 Notes:
 
-- Only chats whose process is still running are listed. Claude Code chats can't be closed from the panel.
-- A chat that skips permission prompts (`bypassPermissions`) holds incoming messages for your approval. In a terminal you get an approve dialog; the Desktop app and VS Code can't show it and drop the message after 5 minutes. To accept annotations there, set [`crossSessionInbound`](https://code.claude.com/docs/en/settings-reference#crosssessioninbound) to `accept` (this accepts messages from all your sessions).
-- Screenshots are saved to your temp folder (kept for 7 days) and Claude gets the file path.
-- The bridge reads Claude Code's per-session messaging token from `~/.claude/sessions`, so it only reaches chats owned by your user. Like the plugin, it only answers the extension, not web pages.
-
-## Antigravity
-
-The same panel can send annotations to Antigravity chats (marked with the Antigravity glyph) and archive them from the panel. No OpenCode needed.
-
-Run the bridge in the background, now and at every login (macOS, Windows, Linux):
-
-```bash
-npx opencode-annotate@latest antigravity-bridge --install
-```
-
-Remove it with:
-
-```bash
-npx opencode-annotate@latest antigravity-bridge --uninstall
-```
-
-Notes:
-
-- Lists active conversations from your running Antigravity hub, resolving each chat's workspace directory (including linked git worktrees) so chats group under the same projects as OpenCode and Claude Code.
-- Delivers annotations through Antigravity's `agentapi send-message` and archives a chat when closed from the panel.
-- Screenshots are saved to your temp folder (pruned after 7 days) and Antigravity gets the file path.
+- **Claude Code (2.1.224 or later):** Only chats whose process is still running are listed; Claude Code chats can't be closed from the panel. A chat that skips permission prompts (`bypassPermissions`) holds incoming messages for your approval (in a terminal you get an approve dialog; the Desktop app and VS Code drop it after 5 minutes unless [`crossSessionInbound`](https://code.claude.com/docs/en/settings-reference#crosssessioninbound) is set to `accept`). The bridge reads Claude Code's per-session messaging token from `~/.claude/sessions`.
+- **Antigravity:** Lists active conversations from your running Antigravity hub, resolves each chat's workspace directory (including linked git worktrees) so chats group under the same projects as OpenCode and Claude Code, delivers annotations through `agentapi send-message`, and archives a chat when closed from the panel.
+- **Screenshots:** Saved to your temp folder (pruned on startup and after 7 days) and passed by file path. Like the plugin, the bridge only answers the extension on `127.0.0.1`, never web pages.
 
 ## How It Works
 

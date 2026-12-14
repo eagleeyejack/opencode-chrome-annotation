@@ -227,15 +227,16 @@ function requireClaim(body) {
 
 async function handleAnnotation(adapter, log, body) {
   requireClaim(body);
-  const { tabId, sessionId, annotation } = body;
+  const { tabId, sessionId, annotation, agent } = body;
   if (!annotation || typeof annotation !== "object")
     throw new Error("annotation is required");
-  await adapter.checkSession(sessionId);
+  await adapter.checkSession(sessionId, agent);
   let text = buildAnnotationPrompt({ ...annotation, tabId: annotation.tabId ?? tabId });
   if (annotation.screenshot?.dataUrl)
     text += `\n\nScreenshot: ${saveScreenshot(adapter.screenshotDir, annotation)}`;
-  await adapter.deliver(sessionId, text);
+  const transport = (await adapter.deliver(sessionId, text, agent)) || adapter.transport;
   log(`annotation delivered sessionId=${sessionId} tabId=${tabId}`);
+  return transport;
 }
 
 // Maps a linked git worktree (e.g. ~/.gemini/antigravity/worktrees/<repo>/<branch>
@@ -282,22 +283,24 @@ export function canonicalDirectory(dir) {
 }
 
 async function route(adapter, log, req, url, port) {
-  if (req.method === "GET" && url.pathname === "/status")
-    return { app: APP_ID, agent: adapter.agent, version: adapter.version, port, pid: process.pid, ...adapter.identity };
+  if (req.method === "GET" && url.pathname === "/status") {
+    const agents = Array.isArray(adapter.agents) ? adapter.agents : [adapter.agent];
+    return { app: APP_ID, agent: adapter.agent, agents, version: adapter.version, port, pid: process.pid, ...adapter.identity };
+  }
   if (req.method === "GET" && url.pathname === "/sessions") {
     const sessions = await adapter.listSessions();
     return {
       sessions: sessions.map((session) => ({
         ...session,
         directory: canonicalDirectory(session.directory),
-        agent: adapter.agent
+        agent: session.agent || adapter.agent
       }))
     };
   }
   if (req.method === "POST" && url.pathname === "/claim") {
     const body = await readJson(req);
     requireClaim(body);
-    await adapter.checkSession(body.sessionId);
+    await adapter.checkSession(body.sessionId, body.agent);
     return { ok: true, sessionId: body.sessionId };
   }
   if (req.method === "POST" && url.pathname === "/unclaim") {
@@ -306,12 +309,13 @@ async function route(adapter, log, req, url, port) {
   }
   if (req.method === "POST" && url.pathname === "/annotation") {
     const body = await readJson(req);
-    await handleAnnotation(adapter, log, body);
-    return { ok: true, sessionId: body.sessionId, transport: adapter.transport };
+    const transport = await handleAnnotation(adapter, log, body);
+    return { ok: true, sessionId: body.sessionId, transport };
   }
   if (req.method === "POST" && url.pathname === "/session/close") {
-    const sessionId = requireSessionId(await readJson(req));
-    await adapter.closeSession(sessionId);
+    const body = await readJson(req);
+    const sessionId = requireSessionId(body);
+    await adapter.closeSession(sessionId, body.agent);
     log(`closed sessionId=${sessionId}`);
     return { ok: true, sessionId };
   }
@@ -369,17 +373,37 @@ async function probeStatus(port) {
 }
 
 function sameBridge(adapter, status) {
-  if (status?.app !== APP_ID || status?.agent !== adapter.agent)
+  if (status?.app !== APP_ID)
+    return false;
+  const coversAgent = status?.agent === adapter.agent
+    || (Array.isArray(status?.agents) && status.agents.includes(adapter.agent));
+  if (!coversAgent)
     return false;
   return Object.entries(adapter.identity).every(([key, value]) => status[key] === value);
 }
 
-// launchd plus a manual run would otherwise list every chat twice.
-async function findRunningBridge(adapter) {
+function overlapsBridge(adapter, status) {
+  if (sameBridge(adapter, status))
+    return true;
+  if (status?.app !== APP_ID || !Array.isArray(adapter.agents))
+    return false;
+  if (!adapter.agents.includes(status?.agent))
+    return false;
+  // A legacy single-agent bridge shares a subset of the unified bridge's identity keys.
+  const sharedKeys = Object.keys(adapter.identity).filter((key) => status[key] !== undefined);
+  return sharedKeys.length > 0 && sharedKeys.every((key) => status[key] === adapter.identity[key]);
+}
+
+async function listStatuses() {
   const ports = [];
   for (let port = PORT_START; port <= PORT_END; port++)
     ports.push(port);
-  const statuses = await Promise.all(ports.map(probeStatus));
+  return (await Promise.all(ports.map(probeStatus))).filter(Boolean);
+}
+
+// launchd plus a manual run would otherwise list every chat twice.
+async function findRunningBridge(adapter) {
+  const statuses = await listStatuses();
   return statuses.find((status) => sameBridge(adapter, status)) || null;
 }
 
@@ -415,19 +439,17 @@ async function start(adapter, log) {
   throw new Error(`All ports ${PORT_START}-${PORT_END} are busy`);
 }
 
-// Stops a bridge for the same identity, wherever it was started from.
-async function stopRunningBridge(adapter) {
-  const running = await findRunningBridge(adapter);
-  if (!running?.pid)
+async function killPid(pid) {
+  if (!pid)
     return;
   try {
-    process.kill(running.pid);
+    process.kill(pid);
   } catch {
     return;
   }
   for (let i = 0; i < 20; i++) {
     try {
-      process.kill(running.pid, 0);
+      process.kill(pid, 0);
     } catch {
       return;
     }
@@ -435,10 +457,20 @@ async function stopRunningBridge(adapter) {
   }
 }
 
+// Stops any running bridge for the same identity (plus any legacy single-agent
+// bridges superseded by a unified bridge), wherever they were started from.
+async function stopRunningBridge(adapter) {
+  const statuses = await listStatuses();
+  const matches = statuses.filter((status) => overlapsBridge(adapter, status));
+  await Promise.all(matches.map((status) => killPid(status.pid)));
+}
+
 function serviceSpec(adapter) {
+  const files = [adapter.scriptPath, CORE_PATH, SERVICE_PATH, ...(adapter.extraFiles || [])];
   return {
     name: adapter.name,
-    files: [adapter.scriptPath, CORE_PATH, SERVICE_PATH],
+    files: [...new Set(files)],
+    replaces: adapter.replaces || [],
     env: adapter.installEnv,
     stopRunning: () => stopRunningBridge(adapter),
     isRunning: async () => Boolean(await findRunningBridge(adapter))
