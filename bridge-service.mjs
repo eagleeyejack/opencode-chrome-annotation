@@ -47,12 +47,12 @@ function copyFiles(spec, dir) {
   return join(dir, basename(spec.files[0]));
 }
 
-// Only drop shared modules (files[1..]) once the last bridge in dir is gone.
+// Only drop shared modules (files[1..]) once no other bridge scripts remain.
 export function removeFiles(spec, dir) {
   rmSync(join(dir, basename(spec.files[0])), { force: true });
   let others = [];
   try {
-    others = readdirSync(dir).filter((file) => file.endsWith("-bridge.mjs"));
+    others = readdirSync(dir).filter((file) => file === "bridge.mjs" || file.endsWith("-bridge.mjs"));
   } catch {}
   if (others.length)
     return;
@@ -315,8 +315,31 @@ async function waitUntil(check, timeoutMs) {
   return false;
 }
 
+// Removes a superseded per-agent login entry (e.g. claude-bridge when moving
+// to the unified bridge) without deleting script files the new bridge imports.
+function uninstallLegacyEntry(name) {
+  const spec = { name, files: [] };
+  if (process.platform === "darwin") {
+    const plistPath = launchAgentPath(spec);
+    run("launchctl", ["bootout", `gui/${process.getuid()}/${launchLabel(spec)}`]);
+    rmSync(plistPath, { force: true });
+  } else if (process.platform === "win32") {
+    const dir = installDir();
+    run("reg.exe", ["delete", RUN_KEY, "/v", runValueName(spec), "/f"]);
+    stopWindowsBridge(dir, name);
+    rmSync(launcherPath(spec, dir), { force: true });
+  } else if (process.platform === "linux") {
+    const path = unitPath(spec);
+    systemctl(["disable", "--now", unitName(spec)]);
+    rmSync(path, { force: true });
+    systemctl(["daemon-reload"]);
+  }
+}
+
 export async function installService(spec) {
   const service = platformService(spec);
+  for (const legacy of spec.replaces || [])
+    uninstallLegacyEntry(legacy);
   await spec.stopRunning();
   const { entry, scriptPath, log } = await service.install(spec);
   if (!(await waitUntil(spec.isRunning, 10000)))
@@ -328,6 +351,9 @@ export async function installService(spec) {
 }
 
 export function uninstallService(spec) {
-  const entry = platformService(spec).uninstall(spec);
+  const service = platformService(spec);
+  for (const legacy of spec.replaces || [])
+    uninstallLegacyEntry(legacy);
+  const entry = service.uninstall(spec);
   console.log(`Removed ${entry} and the installed bridge`);
 }

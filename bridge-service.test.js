@@ -71,15 +71,20 @@ test("systemd unit quotes paths, escapes % and restarts on failure", () => {
 test("removeFiles keeps shared core/service while another bridge is installed", () => {
   const dir = mkdtempSync(join(tmpdir(), "bridge-svc-"));
   try {
-    for (const file of ["claude-bridge.mjs", "antigravity-bridge.mjs", "bridge-core.mjs", "bridge-service.mjs"])
+    for (const file of ["bridge.mjs", "claude-bridge.mjs", "antigravity-bridge.mjs", "bridge-core.mjs", "bridge-service.mjs"])
       writeFileSync(join(dir, file), "");
     removeFiles({ files: ["/src/antigravity-bridge.mjs", "/src/bridge-core.mjs", "/src/bridge-service.mjs"] }, dir);
     assert.equal(existsSync(join(dir, "antigravity-bridge.mjs")), false);
-    assert.equal(existsSync(join(dir, "claude-bridge.mjs")), true);
+    assert.equal(existsSync(join(dir, "bridge.mjs")), true);
     assert.equal(existsSync(join(dir, "bridge-core.mjs")), true);
     assert.equal(existsSync(join(dir, "bridge-service.mjs")), true);
     removeFiles({ files: ["/src/claude-bridge.mjs", "/src/bridge-core.mjs", "/src/bridge-service.mjs"] }, dir);
     assert.equal(existsSync(join(dir, "claude-bridge.mjs")), false);
+    assert.equal(existsSync(join(dir, "bridge.mjs")), true);
+    assert.equal(existsSync(join(dir, "bridge-core.mjs")), true);
+    assert.equal(existsSync(join(dir, "bridge-service.mjs")), true);
+    removeFiles({ files: ["/src/bridge.mjs", "/src/bridge-core.mjs", "/src/bridge-service.mjs"] }, dir);
+    assert.equal(existsSync(join(dir, "bridge.mjs")), false);
     assert.equal(existsSync(join(dir, "bridge-core.mjs")), false);
     assert.equal(existsSync(join(dir, "bridge-service.mjs")), false);
   } finally {
